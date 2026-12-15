@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using BepInEx;
 using BepInEx.Configuration;
 using HarmonyLib;
@@ -88,7 +88,7 @@ namespace RavenM
             }
         }
 
-        public static readonly int EXPECTED_BUILD_NUMBER = 32;
+        public static readonly int EXPECTED_BUILD_NUMBER = 41;
 
         private ConfigEntry<bool> configRavenMDevMod;
         private ConfigEntry<bool> configRavenMAddToBuiltInMutators;
@@ -142,6 +142,7 @@ namespace RavenM
             }
 
             Logger.LogInfo($"Plugin {MyPluginInfo.PLUGIN_GUID} is loaded!");
+            Arcade.ArcadeExtension.NotifyLoaded();
 
             configRavenMDevMod = Config.Bind("General.Toggles",
                                                 "Enable Dev Mode",
@@ -342,9 +343,9 @@ namespace RavenM
             if (overwrittenStringToShow == null)
             {
                 if (GameManager.instance == null || GameManager.instance.buildNumber == Plugin.EXPECTED_BUILD_NUMBER)
-                    GUI.Label(rect, "RavenM loaded, press `M` to show UI on Instant Actions Menu.");
+                    GUI.Label(rect, "RavenM loaded. Press M on Instant Action or Campaigns.");
                 else
-                    GUI.Label(rect, $"RavenM suggests using EA{Plugin.EXPECTED_BUILD_NUMBER}. press `M` to show UI on Instant Actions Menu.");
+                    GUI.Label(rect, $"RavenM suggests EA{Plugin.EXPECTED_BUILD_NUMBER}. Press M on Instant Action or Campaigns.");
             }
             else
                 GUI.Label(rect, $"{overwrittenStringToShow}");

@@ -13,6 +13,7 @@ namespace RavenM;
 public static class Settings
 {
     public static ConfigEntry<bool> debugMode;
+    public static ConfigEntry<bool> arcadeFlowLog;
     public static ConfigEntry<bool> showIngameUI;
     public static ConfigEntry<int> nameTagFontSize;
     public static ConfigEntry<bool> enableNameTagCustomColor;
@@ -65,6 +66,7 @@ public static class Settings
         showTipsAnnouncement = config.Bind("RavenM.Configs","Show tips announcement", true,"");
         forceRepeatConnecting = config.Bind("RavenM.Configs","Force repeat connecting", true,"Auto reepeat connecting to server when timeout");
         debugMode = config.Bind("RavenM.ZDebug", "Debug mode", false, "");
+        arcadeFlowLog = config.Bind("RavenM.Campaigns", "Flow log", false, "Log campaign lobby meta-flow for dual-client debugging.");
         tipsAnnoucement = config.Bind("RavenM.ZDebug.Data", "tipsAnnoucement", "Remember to check updates on our site often!\n---\nThank all testers in discord server for debugging!", "");
         lastGetTipsAnnoucementDate = config.Bind("RavenM.ZDebug.Data", "lastGetTipsAnnoucementDate", "", "");
 
