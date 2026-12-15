@@ -18,6 +18,8 @@ using UnityEngine.UI;
 using System.Threading.Tasks;
 using TMPro;
 using System.Runtime.Serialization;
+using RavenM.Arcade;
+using Ravenfield.Campaign;
 
 namespace RavenM
 {
@@ -36,7 +38,14 @@ namespace RavenM
     {
         static bool Prefix()
         {
-            if (LobbySystem.instance.InLobby && !LobbySystem.instance.IsLobbyOwner && !LobbySystem.instance.ReadyToPlay)
+            bool campaignLobby = Arcade.ArcadeLobbyKeys.IsCampaignLobby();
+            bool hostDrivenCampaignStart = campaignLobby
+                && (Arcade.ArcadeSession.ApplyingSnapshot || Arcade.ArcadeSession.PendingMissionStart);
+
+            if (LobbySystem.instance.InLobby
+                && !LobbySystem.instance.IsLobbyOwner
+                && !LobbySystem.instance.ReadyToPlay
+                && !hostDrivenCampaignStart)
             {
                 LobbySystem.instance.NotificationText = LobbySystem.instance.isChatOnlyLobby ? "You are in chat only mode now, use `/chatonly` to refresh" : "Please wait for host to start game...";
                 return false;
@@ -62,16 +71,20 @@ namespace RavenM
 
             if (LobbySystem.instance.IsLobbyOwner)
             {
-                IngameNetManager.instance.OpenRelay();
+                if (!campaignLobby || !Arcade.ArcadeSessionLifetime.HasListenSocket())
+                    IngameNetManager.instance.OpenRelay();
 
-                LobbySystem.instance.SetLobbyDataDedup("started", "yes");
+                if (!campaignLobby)
+                    LobbySystem.instance.SetLobbyDataDedup("started", "yes");
             }
             
             if (GameManager.instance.gameModeParameters != null && GameManager.instance.gameModeParameters.playerTeam == -1)
             {
                 LobbySystem.instance.EnableWallhack = true;
             }
-            LobbySystem.instance.ReadyToPlay = false;
+
+            if (!campaignLobby)
+                LobbySystem.instance.ReadyToPlay = false;
             return true;
         }
     }
@@ -212,6 +225,12 @@ namespace RavenM
             if (!LobbySystem.instance.LobbyDataReady)
                 return;
 
+            if (Arcade.ArcadeLobbyKeys.IsCampaignLobby())
+            {
+                Arcade.ArcadeSessionLifetime.EnsureNetworkForCampaignScene();
+                return;
+            }
+
             if (LobbySystem.instance.IsLobbyOwner)
                 IngameNetManager.instance.StartAsServer();
             else
@@ -236,9 +255,10 @@ namespace RavenM
     [HarmonyPatch(typeof(InstantActionConfigMenu), "SetGameMode")]   
     public class SetGameModePatch
     {
-        static void Postfix(GameObject prefab)
+        static void Postfix(GameModeInfo info, bool resetConfiguration)
         {
-            LobbySystem.instance.currentGameMode = prefab.GetComponent<GameModeBase>().gameModeType;
+            if (info != null)
+                LobbySystem.instance.currentGameMode = info.legacyType;
         }
     }
 
@@ -331,6 +351,27 @@ namespace RavenM
             if (!LobbySystem.instance.InLobby || !LobbySystem.instance.LobbyDataReady || LobbySystem.instance.IsLobbyOwner || LobbySystem.instance.ModsToDownload.Count > 0)
                 return;
 
+            if (ArcadeLobbyKeys.IsCampaignLobby())
+                ArcadeLobbySync.ResetApplyCache();
+
+            try
+            {
+                if (Arcade.ArcadeSession.MetaSyncActive
+                    && Arcade.ArcadeSession.IsNonHostClient()
+                    && Arcade.ArcadeSession.SafeIsInLobbyScene()
+                    && CampaignState.HasActiveCampaign())
+                {
+                    var save = CampaignState.GetSaveData();
+                    Arcade.ArcadeMapSync.Reset();
+                    if (Arcade.ArcadeMapSync.HasRolledMaps(save))
+                        Arcade.ArcadeMapSync.RebuildFromSave(save);
+                }
+            }
+            catch (System.Exception ex)
+            {
+                Plugin.logger.LogWarning($"[AfterModsLoaded] ArcadeMapSync rebuild: {ex.Message}");
+            }
+
             SteamMatchmaking.SetLobbyMemberData(LobbySystem.instance.ActualLobbyID, "loaded", "yes");
         }
     }
@@ -349,6 +390,8 @@ namespace RavenM
             LobbySystem.instance.shouldHideInLobbyMenu = false;
             LobbySystem.instance.shouldShowMoreOptions = false;
 
+            ArcadeLobbySync.ResetApplyCache();
+            ArcadeLobbyUiGuard.Reset();
             ChatManager.instance.ResetChat();
         }
     }
@@ -427,7 +470,11 @@ namespace RavenM
 
         public bool InLobby = false;
 
-        // whether the client has already entered the lobby after steam fetching its data
+        /// <summary>
+        /// Set when opening the host UI.
+        /// </summary>
+        public string PendingLobbyMode = ArcadeLobbyKeys.ModeInstant;
+
         public bool LobbyDataReady = false;
 
         public string LobbyMemberCap = "250";
@@ -469,7 +516,7 @@ namespace RavenM
 
         public bool RequestModReload = false;
 
-        public GameModeType currentGameMode = GameModeType.Battalion;
+        public GameModeType currentGameMode = GameModeType.Battle;
 
         // used for mod config list to avoid set up game config too many times, list index is team index
         public List<Dictionary<VehicleSpawner.VehicleSpawnType, string>> currentVehicleList;
@@ -730,9 +777,84 @@ namespace RavenM
             return Plugin.BuildGUID == SteamMatchmaking.GetLobbyData(id, HASH_LOBBYDATA_BUILDID);
         }
 
+        /// <summary>
+        /// Accept the user.
+        /// </summary>
+        public static bool TryParseLobbyId(string text, out CSteamID lobbyId)
+        {
+            lobbyId = CSteamID.Nil;
+            if (string.IsNullOrWhiteSpace(text))
+                return false;
+
+            text = text.Trim();
+
+            if (ulong.TryParse(text, out ulong asUlong) && asUlong > uint.MaxValue)
+            {
+                lobbyId = new CSteamID(asUlong);
+                return lobbyId.IsValid();
+            }
+
+            if (uint.TryParse(text, out uint accountId))
+            {
+                lobbyId = new CSteamID(
+                    new AccountID_t(accountId),
+                    (uint)EChatSteamIDInstanceFlags.k_EChatInstanceFlagLobby
+                        | (uint)EChatSteamIDInstanceFlags.k_EChatInstanceFlagMMSLobby,
+                    EUniverse.k_EUniversePublic,
+                    EAccountType.k_EAccountTypeChat);
+                return lobbyId.IsValid();
+            }
+
+            return false;
+        }
+
+        public static string FormatLobbyEnterFailure(EChatRoomEnterResponse response, ulong lobbySteamId)
+        {
+            string hint;
+            switch (response)
+            {
+                case EChatRoomEnterResponse.k_EChatRoomEnterResponseDoesntExist:
+                    hint = "Lobby gone.";
+                    break;
+                case EChatRoomEnterResponse.k_EChatRoomEnterResponseNotAllowed:
+                    hint = "Not allowed.";
+                    break;
+                case EChatRoomEnterResponse.k_EChatRoomEnterResponseFull:
+                    hint = "Lobby is full.";
+                    break;
+                case EChatRoomEnterResponse.k_EChatRoomEnterResponseError:
+                    hint = "Steam returned Error.";
+                    break;
+                case EChatRoomEnterResponse.k_EChatRoomEnterResponseBanned:
+                    hint = "Banned from this lobby.";
+                    break;
+                case EChatRoomEnterResponse.k_EChatRoomEnterResponseLimited:
+                    hint = "Limited Steam account cannot join.";
+                    break;
+                case EChatRoomEnterResponse.k_EChatRoomEnterResponseClanDisabled:
+                    hint = "Community lobby disabled.";
+                    break;
+                case EChatRoomEnterResponse.k_EChatRoomEnterResponseCommunityBan:
+                    hint = "Community ban prevents join.";
+                    break;
+                case EChatRoomEnterResponse.k_EChatRoomEnterResponseMemberBlockedYou:
+                case EChatRoomEnterResponse.k_EChatRoomEnterResponseYouBlockedMember:
+                    hint = "Block between accounts.";
+                    break;
+                case EChatRoomEnterResponse.k_EChatRoomEnterResponseRatelimitExceeded:
+                    hint = "Please try again later.";
+                    break;
+                default:
+                    hint = "See Steamworks EChatRoomEnterResponse.";
+                    break;
+            }
+
+            return $"Join failed: {response} ({(int)response})\n{hint}\nlobbySteamId={lobbySteamId}";
+        }
+
         private void OnLobbyEnter(LobbyEnter_t pCallback)
         {
-            Plugin.logger.LogInfo("Joined lobby!");
+            Plugin.logger.LogInfo($"Joined lobby callback steamId={pCallback.m_ulSteamIDLobby} response={pCallback.m_EChatRoomEnterResponse}");
             CurrentBannedMembers.Clear();
             LobbySetCache.Clear();
             CleanModConfigList();
@@ -746,7 +868,10 @@ namespace RavenM
 
             if (pCallback.m_EChatRoomEnterResponse != (uint)EChatRoomEnterResponse.k_EChatRoomEnterResponseSuccess)
             {
-                NotificationText = $"Unknown error joining lobby. (Does it still exist?)\nCode: {pCallback.m_EChatRoomEnterResponse}";
+                var response = (EChatRoomEnterResponse)pCallback.m_EChatRoomEnterResponse;
+                string detail = FormatLobbyEnterFailure(response, pCallback.m_ulSteamIDLobby);
+                NotificationText = detail;
+                Plugin.logger.LogWarning($"[LobbyJoin] OnLobbyEnter failed: {detail}");
                 InLobby = false;
                 return;
             }
@@ -802,6 +927,9 @@ namespace RavenM
                 SetLobbyDataDedup("mods", string.Join(",", mods.ToArray()));
                 SteamMatchmaking.SetLobbyMemberData(ActualLobbyID, "loaded", "yes");
                 SetLobbyDataDedup("started", "false");
+                SetLobbyDataDedup(ArcadeLobbyKeys.LobbyMode, PendingLobbyMode ?? ArcadeLobbyKeys.ModeInstant);
+                if (ArcadeLobbyKeys.IsCampaignLobby())
+                    ArcadeLobbySync.ResetApplyCache();
 
                 // have i said this part is from personperhaps?? when he is available
                 ulong totalModSize = 0;
@@ -828,7 +956,11 @@ namespace RavenM
                 OwnerID = new CSteamID(ulong.Parse(SteamMatchmaking.GetLobbyData(ActualLobbyID, "owner")));
                 Plugin.logger.LogInfo($"Host ID: {OwnerID}");
 
-                MainMenu.instance.OpenPageIndex(MainMenu.PAGE_INSTANT_ACTION);
+                ArcadeLobbySync.ResetApplyCache();
+                if (ArcadeLobbyKeys.IsCampaignLobby())
+                    MainMenu.instance.OpenPageIndex(MainMenu.PAGE_CAMPAIGN);
+                else
+                    MainMenu.instance.OpenPageIndex(MainMenu.PAGE_INSTANT_ACTION);
                 ReadyToPlay = false;
 
                 /*
@@ -984,7 +1116,7 @@ namespace RavenM
             Plugin.logger.LogInfo("Check game parameters");
             // TO DO: further check for some modded game mode
             // can you fxxkin believe when you restart and back to here from ingame, the game mode is wrong one, the default value??? so the non-host client will stick into wrong mode. of course this is also because the game mode is set only when its changed
-            instantActionConfigMenu.Method("SetGameMode", GameManager.GetGameModePrefab(LobbySystem.instance.currentGameMode)).GetValue();
+            instantActionConfigMenu.Method("SetGameMode", GameModeCompat.ResolveGameModeInfo(LobbySystem.instance.currentGameMode), false).GetValue();
             
             instantActionConfigMenu.Method("StartGame").GetValue();
         }
@@ -1009,16 +1141,31 @@ namespace RavenM
 
             if (Input.GetKeyDown(KeyCode.M) && !InLobby)
             {
+                int openPage = ArcadeLobbyKeys.GetMenuPage();
+                if (ArcadeLobbyKeys.IsCampaignMenuPage(openPage))
+                    PendingLobbyMode = ArcadeLobbyKeys.ModeCampaign;
+                else if (openPage == MainMenu.PAGE_INSTANT_ACTION)
+                    PendingLobbyMode = ArcadeLobbyKeys.ModeInstant;
+
                 if (GUIStack.Count == 0)
                     GUIStack.Push(GUIStackState.Main);
                 else
                     GUIStack.Clear();
             }
 
-            if (MainMenu.instance != null
-                && (int)typeof(MainMenu).GetField("page", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(MainMenu.instance) < MainMenu.PAGE_INSTANT_ACTION
-                && InLobby)
-                MainMenu.instance.OpenPageIndex(MainMenu.PAGE_INSTANT_ACTION);
+            if (MainMenu.instance != null && InLobby)
+            {
+                int page = (int)typeof(MainMenu).GetField("page", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(MainMenu.instance);
+                if (ArcadeLobbyKeys.IsCampaignLobby())
+                {
+                    if (page < MainMenu.PAGE_INSTANT_ACTION)
+                        MainMenu.instance.OpenPageIndex(MainMenu.PAGE_CAMPAIGN);
+                }
+                else if (page < MainMenu.PAGE_INSTANT_ACTION)
+                {
+                    MainMenu.instance.OpenPageIndex(MainMenu.PAGE_INSTANT_ACTION);
+                }
+            }
 
             if (LoadedServerMods && RequestModReload)
             {
@@ -1039,17 +1186,50 @@ namespace RavenM
             // which is also important.
             // InstantActionMaps.instance.gameModeDropdown.value = 0;
             // TODO: do not use index to select vehicle
-            var instantActionConfigMenu = Traverse.Create(InstantActionConfigMenu.instance);
-            var mapEntryData = instantActionConfigMenu.Field("selectedMap").GetValue<MapEntryData>();
-            var playerTeamDD = instantActionConfigMenu.Field("playerTeamDD").GetValue<TMP_Dropdown>();
-            var nightToggle = instantActionConfigMenu.Field("nightToggle").GetValue<Toggle>();
             if (isChatOnlyLobby)
             {
                 SetLobbyMemberDataDedup("team", HASH_LOBBYDATAM_TEAM_GUEST);
                 return;
             }
+
+            if (ArcadeLobbyKeys.IsCampaignLobby())
+            {
+                SetLobbyMemberDataDedup("team", "E");
+                if (IsLobbyOwner)
+                {
+                    ArcadeLobbySync.PublishFromCampaignMenu();
+                }
+                else
+                {
+                    string loaded = SteamMatchmaking.GetLobbyMemberData(ActualLobbyID, SteamUser.GetSteamID(), "loaded");
+                    string started = SteamMatchmaking.GetLobbyData(ActualLobbyID, "started");
+                    bool ingame = GameManager.IsIngame(out _);
+                    ArcadeLobbySync.LogClientTick(loaded, started, ModsToDownload.Count, ingame);
+
+                    if (loaded == "yes")
+                    {
+                        ArcadeLobbySync.TryApplyToCampaignMenu();
+                        ArcadeLobbyUiGuard.Tick();
+                        if (started == "yes"
+                            && !GameManager.IsInLoadingScreen() && !ingame)
+                        {
+                            ArcadeLobbySync.StartAsClient();
+                        }
+                    }
+                    else if (started == "yes")
+                    {
+                        ArcadeLobbySync.LogClientTick(loaded, started, ModsToDownload.Count, ingame);
+                    }
+                }
+                return;
+            }
+
+            var instantActionConfigMenu = Traverse.Create(InstantActionConfigMenu.instance);
+            var mapEntryData = instantActionConfigMenu.Field("selectedMap").GetValue<MapEntryData>();
+            var playerTeamDD = instantActionConfigMenu.Field("playerTeamDD").GetValue<TMP_Dropdown>();
+            var nightToggle = instantActionConfigMenu.Field("nightToggle").GetValue<Toggle>();
             // Don't allow spectator.
-            else if (playerTeamDD.value == 0)
+            if (playerTeamDD.value == 0)
             {
                 SetLobbyMemberDataDedup("team", "E");
             }
@@ -1097,8 +1277,9 @@ namespace RavenM
                         var type = vehicleDict.Key;
                         var slotInfo = vehicleDict.Value;
 
-                        foreach (var prefab in slotInfo.AllPrefabs())
+                        foreach (var vehicle in slotInfo.All())
                         {
+                            var prefab = vehicle.prefab;
                             bool isDefault = true; // Default vehicle.
                             int idx = Array.IndexOf(ActorManager.instance.defaultVehiclePrefabs, prefab);
 
@@ -1108,7 +1289,7 @@ namespace RavenM
                                 idx = sortedModdedVehicles.IndexOf(prefab);
                             }
 
-                            if (slotInfo.IsAvailable(prefab, out var tier))
+                            if (slotInfo.IsAvailable(vehicle, out var tier))
                                 vehicles.Add($"{isDefault}#{(int)tier}#{idx}");
                         }
 
@@ -1121,8 +1302,9 @@ namespace RavenM
                         var type = turretPrefab.Key;
                         var slotInfo = turretPrefab.Value;
 
-                        foreach (var prefab in slotInfo.AllPrefabs())
+                        foreach (var vehicle in slotInfo.All())
                         {
+                            var prefab = vehicle.prefab;
                             bool isDefault = true; // Default turret.
                             int idx = Array.IndexOf(ActorManager.instance.defaultTurretPrefabs, prefab);
 
@@ -1134,7 +1316,7 @@ namespace RavenM
                                 idx = moddedTurrets.IndexOf(prefab);
                             }
 
-                            if (slotInfo.IsAvailable(prefab, out var tier))
+                            if (slotInfo.IsAvailable(vehicle, out var tier))
                                 turrets.Add($"{isDefault}#{(int)tier}#{idx}");
                         }
 
@@ -1168,9 +1350,15 @@ namespace RavenM
                     enabledMutators.Add(id);
 
                     var serializedMutators = new JSONArray();
+                    var mutatorConfiguration = ModManager.GetMutatorConfiguration(mutator);
                     foreach (var item in mutator.configuration.GetAllFields())
                     {
-                        JSONNode node = new JSONString(item.SerializeValue());
+                        if (item.GetFieldType() == GameModeConfigurationField.FieldType.Label)
+                        {
+                            serializedMutators.Add(new JSONString(""));
+                            continue;
+                        }
+                        JSONNode node = new JSONString(mutatorConfiguration.SerializeField(item.id));
                         serializedMutators.Add(node);
                     }
 
@@ -1182,7 +1370,7 @@ namespace RavenM
             {
                 var modeType = (GameModeType)int.Parse( SteamMatchmaking.GetLobbyData(ActualLobbyID, "gameMode") ); 
                 if ( modeType != currentGameMode )  // FIXME: the game mode should be chosen after the map is selected?
-                    instantActionConfigMenu.Method("SetGameMode", GameManager.GetGameModePrefab(modeType)).GetValue();
+                    instantActionConfigMenu.Method("SetGameMode", GameModeCompat.ResolveGameModeInfo(modeType), false).GetValue();
                 var isNightEnable = bool.Parse(SteamMatchmaking.GetLobbyData(ActualLobbyID, "nightMode"));
                 InstantActionConfigMenu.instance.ToggleNight(isNightEnable);
                 nightToggle.isOn = isNightEnable;
@@ -1298,7 +1486,7 @@ namespace RavenM
                             {
                                 prefab = sortedModdedVehicles[idx];
                             }
-                            teamInfo.AddVehicle(type, (RarityTier)int.Parse(vehicleInfo[1]), prefab);
+                            teamInfo.AddVehicle(type, (RarityTier)int.Parse(vehicleInfo[1]), VehicleInfo.GetFromPrefab(prefab));
 
                         }
                         currentVehicleList[i][type] = vehicleList;
@@ -1339,7 +1527,7 @@ namespace RavenM
                             {
                                 prefab = ModManager.AllTurretPrefabs().ToList()[idx];
                             }
-                            teamInfo.AddTurret(type, (RarityTier)int.Parse(turretInfo[1]), prefab);
+                            teamInfo.AddTurret(type, (RarityTier)int.Parse(turretInfo[1]), VehicleInfo.GetFromPrefab(prefab));
                         }
                         currentTurretList[i][type] = turretList;
                         changedTurrets = true;
@@ -1404,13 +1592,14 @@ namespace RavenM
 
                                 string[] config = configList.ToArray();
 
+                                var mutatorConfiguration = ModManager.GetMutatorConfiguration(mutator);
                                 for (int i = 0; i < mutator.configuration.GetAllFields().Count(); i++)
                                 {
                                     var item = mutator.configuration.GetAllFields().ElementAt(i);
-                                    if (item.SerializeValue() != "")
-                                    {
-                                        item?.DeserializeValue(config[i]);
-                                    }
+                                    if (item.GetFieldType() == GameModeConfigurationField.FieldType.Label)
+                                        continue;
+                                    if (i < config.Length && !string.IsNullOrEmpty(config[i]))
+                                        mutatorConfiguration.Deserialize(item.id, config[i]);
                                 }
                             }
                         }
@@ -1426,7 +1615,13 @@ namespace RavenM
                 // no 
                 if (SteamMatchmaking.GetLobbyData(ActualLobbyID, "started") == "yes")
                 {
-                    StartAsClient();
+                    if (ArcadeLobbyKeys.IsCampaignLobby())
+                    {
+                        if (!CampaignState.HasActiveCampaign())
+                            ArcadeLobbySync.StartAsClient();
+                    }
+                    else
+                        StartAsClient();
                 }
                 
             }
@@ -1437,22 +1632,7 @@ namespace RavenM
             if (GameManager.instance == null || GameManager.IsIngame(out _) && (Settings.showInLobbyMenuAtPauseMenu.Value ? (IngameMenuUi.instance != null && !IngameMenuUi.instance.canvas.enabled) : (LoadoutUi.instance != null && LoadoutUi.HasBeenClosed())) )
                 return;
 
-            if (MainMenu.instance != null)
-            {
-                var menu_page = (int)typeof(MainMenu).GetField("page", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(MainMenu.instance);
-                if (menu_page != MainMenu.PAGE_INSTANT_ACTION)
-                    return;
-                else
-                {
-                    if (GUI.Button(new Rect(Screen.width/2-75, Screen.height-25, 150, 30f), "Multiplayer") & !InLobby)
-                    {
-                        if (GUIStack.Count == 0)
-                            GUIStack.Push(GUIStackState.Main);
-                        else
-                            GUIStack.Clear();
-                    }
-                }
-            }
+            // Multiplayer entry is M (sets PendingLobbyMode from current menu page). No OnGUI button.
 
             var lobbyStyle = new GUIStyle(GUI.skin.box);
             lobbyStyle.normal.background = LobbyBackground;
@@ -1527,9 +1707,10 @@ namespace RavenM
                 GUILayout.EndArea();
             }
 
-            var windowRect = new Rect(10f, 10f, 150f, 500f);
-            var windowRectForAnnouncement = new Rect(160f, 10f, 150f, 500f);
-            var windowRectForHiddenInLobbyMenu = new Rect(10f, 10f, 150f, 32f);
+            const float lobbyPanelWidth = 220f;
+            var windowRect = new Rect(10f, 10f, lobbyPanelWidth, 520f);
+            var windowRectForAnnouncement = new Rect(10f + lobbyPanelWidth + 10f, 10f, 150f, 500f);
+            var windowRectForHiddenInLobbyMenu = new Rect(10f, 10f, lobbyPanelWidth, 32f);
             var shouldShowTipAnnouncementAsRavenMMenuShown = false;
             if (!InLobby && GUIStack.Count != 0 && GameManager.IsInMainMenu())
             {
@@ -1621,12 +1802,26 @@ namespace RavenM
                         if (int.Parse(LobbyMemberCap) > 250)
                             LobbyMemberCap = "250";
 
-                        SteamMatchmaking.CreateLobby(PrivateLobby ? ELobbyType.k_ELobbyTypeFriendsOnly : ELobbyType.k_ELobbyTypePublic, int.Parse(LobbyMemberCap));
+                        int page = ArcadeLobbyKeys.GetMenuPage();
+                        if (ArcadeLobbyKeys.IsCampaignMenuPage(page))
+                            PendingLobbyMode = ArcadeLobbyKeys.ModeCampaign;
+                        else if (page == MainMenu.PAGE_INSTANT_ACTION)
+                            PendingLobbyMode = ArcadeLobbyKeys.ModeInstant;
+
+                        var lobbyType = PrivateLobby ? ELobbyType.k_ELobbyTypeFriendsOnly : ELobbyType.k_ELobbyTypePublic;
+                        Plugin.logger.LogInfo($"[LobbyJoin] CreateLobby type={lobbyType} cap={LobbyMemberCap} pendingMode={PendingLobbyMode}");
+                        SteamMatchmaking.CreateLobby(lobbyType, int.Parse(LobbyMemberCap));
                         InLobby = true;
                         IsLobbyOwner = true;
                         LobbyDataReady = false;
 
                         ChatManager.instance.AppendToChatLink(ChatManager.HASH_USER_NULL, "Waiting Steam... If you are stuck in here for a long time, use `/forceback` to cancel");
+                        ChatManager.instance.AppendToChatLink(ChatManager.HASH_USER_NULL,
+                            PendingLobbyMode == ArcadeLobbyKeys.ModeCampaign
+                                ? "Lobby mode: Campaigns"
+                                : "Lobby mode: Instant Action");
+                        if (PrivateLobby)
+                            ChatManager.instance.AppendToChatLink(ChatManager.HASH_USER_NULL, "FRIENDS ONLY.");
                     }
 
                     if (GUILayout.Button("BACK"))
@@ -1702,21 +1897,32 @@ namespace RavenM
 
                     GUILayout.Space(5f);
 
-                    GUILayout.BeginHorizontal();
-                    JoinLobbyID = GUILayout.TextField(JoinLobbyID, GUILayout.Width(85));
-                    if (GUILayout.Button("JOIN"))
+                    JoinLobbyID = GUILayout.TextField(JoinLobbyID);
+                    if (GUILayout.Button("JOIN BY ID"))
                     {
-                        if (uint.TryParse(JoinLobbyID, out uint idLong))
+                        if (TryParseLobbyId(JoinLobbyID, out CSteamID lobbyId))
                         {
-                            CSteamID lobbyId = new CSteamID(new AccountID_t(idLong), (uint)EChatSteamIDInstanceFlags.k_EChatInstanceFlagLobby | (uint)EChatSteamIDInstanceFlags.k_EChatInstanceFlagMMSLobby, EUniverse.k_EUniversePublic, EAccountType.k_EAccountTypeChat);
                             LobbyView = lobbyId;
-                            if (SteamMatchmaking.GetLobbyMemberLimit(lobbyId) != 0)
-                                GUIStack.Push(GUIStackState.View);
-                            else
-                                NotificationText = "Unknown error joining lobby. (Does it still exist?)";
+                            int memberLimit = SteamMatchmaking.GetLobbyMemberLimit(lobbyId);
+                            bool requested = SteamMatchmaking.RequestLobbyData(lobbyId);
+                            Plugin.logger.LogInfo($"[LobbyJoin] ID join parse ok steamId={lobbyId} accountId={lobbyId.GetAccountID()} memberLimit={memberLimit} RequestLobbyData={requested}");
+
+                            GUIStack.Push(GUIStackState.View);
+                            if (memberLimit == 0)
+                            {
+                                NotificationText =
+                                    "Lobby data not cached yet.\n" +
+                                    "Opened lobby view anyway - press JOIN.\n" +
+                                    $"steamId={lobbyId}\naccountId={lobbyId.GetAccountID()}\nRequestLobbyData={requested}";
+                                Plugin.logger.LogWarning($"[LobbyJoin] memberLimit=0 for {lobbyId}.");
+                            }
+                        }
+                        else
+                        {
+                            NotificationText = $"Invalid lobby ID.\nGot: '{JoinLobbyID}'";
+                            Plugin.logger.LogWarning($"[LobbyJoin] failed to parse JoinLobbyID='{JoinLobbyID}'");
                         }
                     }
-                    GUILayout.EndHorizontal();
 
                     GUILayout.Space(5f);
 
@@ -1790,6 +1996,10 @@ namespace RavenM
                         // yeah some compatible ability with ravenm cn build
                         if (SteamMatchmaking.GetLobbyData(LobbyView, "lobbyPasssword") == "")
                         {
+                            int limit = SteamMatchmaking.GetLobbyMemberLimit(LobbyView);
+                            string lobbyName = SteamMatchmaking.GetLobbyData(LobbyView, "lobbyname");
+                            string lobbyMode = SteamMatchmaking.GetLobbyData(LobbyView, "lobbyMode");
+                            Plugin.logger.LogInfo($"[LobbyJoin] JoinLobby steamId={LobbyView} accountId={LobbyView.GetAccountID()} limit={limit} name='{lobbyName}' lobbyMode='{lobbyMode}' build_id='{lobbyGUID}'");
                             SteamMatchmaking.JoinLobby(LobbyView);
                             InLobby = true;
                             IsLobbyOwner = false;
@@ -1917,13 +2127,26 @@ namespace RavenM
 
                 GUILayout.BeginHorizontal();
                 GUILayout.FlexibleSpace();
-                GUILayout.Label(ActualLobbyID.GetAccountID().ToString());
+                string shortId = ActualLobbyID.GetAccountID().ToString();
+                GUILayout.Label($"ID {shortId}");
                 if (GUILayout.Button("COPY ID"))
                 {
-                    GUIUtility.systemCopyBuffer = ActualLobbyID.GetAccountID().ToString();
+                    GUIUtility.systemCopyBuffer = shortId;
+                    Plugin.logger.LogInfo($"[LobbyJoin] copied accountId={shortId} fullSteamId={ActualLobbyID}");
+                }
+                if (GUILayout.Button("COPY FULL"))
+                {
+                    GUIUtility.systemCopyBuffer = ActualLobbyID.m_SteamID.ToString();
+                    Plugin.logger.LogInfo($"[LobbyJoin] copied fullSteamId={ActualLobbyID.m_SteamID}");
                 }
                 GUILayout.FlexibleSpace();
                 GUILayout.EndHorizontal();
+                if (IsLobbyOwner)
+                {
+                    GUILayout.Label(PrivateLobby
+                        ? "<color=yellow>FRIENDS ONLY</color>"
+                        : "PUBLIC LOBBY");
+                }
 
                 GUILayout.Space(3f);
 
@@ -2056,7 +2279,7 @@ namespace RavenM
 
             if (ModsToDownload.Count > 0)
             {
-                GUILayout.BeginArea(new Rect(160f, 10f, 150f, 540f), string.Empty);
+                GUILayout.BeginArea(new Rect(10f + 220f + 10f, 10f, 150f, 540f), string.Empty);
                 GUILayout.BeginVertical(lobbyStyle);
 
                 int hasDownloaded = ServerMods.Count - ModsToDownload.Count;

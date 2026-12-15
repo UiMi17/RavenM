@@ -1,4 +1,5 @@
 using System;
+using RavenM.Arcade;
 using RavenM.DiscordGameSDK;
 using Steamworks;
 using UnityEngine;
@@ -27,7 +28,10 @@ public class PregamingMenuUI : MonoBehaviour
         }
         if (Plugin.instance.startupLobbyId != CSteamID.Nil && !hasOpenMainMenu && GameManager.instance != null && ModManager.instance.contentHasFinishedLoading)
             {
-                MainMenu.instance.OpenPageIndex(MainMenu.PAGE_INSTANT_ACTION);
+                string mode = SteamMatchmaking.GetLobbyData(Plugin.instance.startupLobbyId, ArcadeLobbyKeys.LobbyMode);
+                MainMenu.instance.OpenPageIndex(mode == ArcadeLobbyKeys.ModeCampaign
+                    ? MainMenu.PAGE_CAMPAIGN
+                    : MainMenu.PAGE_INSTANT_ACTION);
                 Plugin.logger.LogInfo("Open mainmenu before joining lobby");
                 hasOpenMainMenu = true;
                 return;

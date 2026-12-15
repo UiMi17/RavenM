@@ -12,6 +12,7 @@ using System.Runtime.InteropServices;
 using UnityEngine;
 using Ravenfield.SpecOps;
 using Ravenfield.Trigger;
+using Ravenfield.Campaign;
 using RavenM.Commands;
 using Ravenfield.Mods.Data;
 
@@ -28,6 +29,15 @@ namespace RavenM
             if (!IngameNetManager.instance.IsClient)
                 return;
 
+            if (LobbySystem.instance != null
+                && LobbySystem.instance.InLobby
+                && Arcade.ArcadeLobbyKeys.IsCampaignLobby()
+                && CampaignState.HasActiveCampaign())
+            {
+                Arcade.ArcadeFlowLog.Log("Skip P2P teardown on ReturnToMenu (campaign session still active)");
+                return;
+            }
+
             Plugin.logger.LogInfo($"Close connection as ReturnToMenu()");
             SteamNetworkingSockets.CloseConnection(IngameNetManager.instance.C2SConnection, 0, string.Empty, false);
 
@@ -35,6 +45,7 @@ namespace RavenM
                 SteamNetworkingSockets.CloseListenSocket(IngameNetManager.instance.ServerSocket);
 
             IngameNetManager.instance.ResetState();
+            Arcade.ArcadeSessionLifetime.OnLeftNetworkSession();
         }
     }
 
@@ -148,22 +159,39 @@ namespace RavenM
 
         static void Postfix(Actor __result)
         {
-            if (!IngameNetManager.instance.IsClient)
-                return;
-
             if (__result == null)
                 return;
 
-            if (IngameNetManager.instance.ClientCanSpawnBot)
+            var net = IngameNetManager.instance;
+            if (net == null)
                 return;
 
-            // Smaller integers do better with ProtoBuf's integer compression.
-            int id = IngameNetManager.instance.BotIdGen++;
+            // Packet handler (host or client) is about to assign actor_packet.Id — do not steal ownership.
+            if (net.ClientCanSpawnBot)
+                return;
 
+            if (!net.IsClient && !net.IsHost)
+                return;
+
+            var existing = __result.GetComponent<GuidComponent>();
+            if (existing != null)
+            {
+                if (net.IsHost && !(__result.controller is NetActorController))
+                {
+                    net.ClientActors[existing.guid] = __result;
+                    net.OwnedActors.Add(existing.guid);
+                }
+                return;
+            }
+
+            // Host (or allowed local spawn): take ownership.
+            if (!net.IsHost && net.IsClient)
+                return;
+
+            int id = net.BotIdGen++;
             __result.gameObject.AddComponent<GuidComponent>().guid = id;
-
-            IngameNetManager.instance.ClientActors.Add(id, __result);
-            IngameNetManager.instance.OwnedActors.Add(id);
+            net.ClientActors[id] = __result;
+            net.OwnedActors.Add(id);
         }
     }
 
@@ -679,7 +707,9 @@ namespace RavenM
             if (Input.GetKeyDown(KeyCode.F7))
                 _showSpecificOutbound = !_showSpecificOutbound;
 
-            if (GameManager.instance != null && GameManager.IsIngame() && !isConnectedToServer && Settings.forceRepeatConnecting.Value && Time.time - whenStartConnecting > 23)
+            Arcade.ArcadeMetaNet.TickHost();
+
+            if (GameManager.instance != null && GameManager.IsIngame(out _) && !isConnectedToServer && Settings.forceRepeatConnecting.Value && Time.time - whenStartConnecting > 23)
             {
                 StartCoroutine(RepeatTryConnect());
                 Plugin.logger.LogInfo("Re-connecting for timeout in Update()");
@@ -687,7 +717,7 @@ namespace RavenM
 
             // AKA Tilde Key.
                 if (Input.GetKeyDown(PlaceMarkerKeybind)
-                    && GameManager.instance != null && GameManager.IsIngame()
+                    && GameManager.instance != null && GameManager.IsIngame(out _)
                     && !ActorManager.instance.player.dead
                     && ActorManager.instance.player.activeWeapon != null)
                 {
@@ -946,6 +976,13 @@ namespace RavenM
 
         public void OpenRelay()
         {
+            if (ServerSocket != HSteamListenSocket.Invalid)
+            {
+                Plugin.logger.LogInfo("OpenRelay skipped — listen socket already active.");
+                IsHost = true;
+                return;
+            }
+
             Plugin.logger.LogInfo("Starting server socket for connections.");
 
             ServerConnections.Clear();
@@ -986,28 +1023,53 @@ namespace RavenM
             C2SConnection = SteamNetworkingSockets.ConnectP2P(ref iden, 0, 0, null);
         }
 
+        /// <summary>
+        /// Campaign lobby↔battle drops C2S briefly; reconnect instead of dumping to main menu.
+        /// </summary>
+        bool TryReconnectCampaignClient(string reason)
+        {
+            if (IsHost)
+                return false;
+            if (LobbySystem.instance == null || !LobbySystem.instance.InLobby)
+                return false;
+            if (!Arcade.ArcadeLobbyKeys.IsCampaignLobby())
+                return false;
+            if (!CampaignState.HasActiveCampaign())
+                return false;
+
+            Plugin.logger.LogInfo($"Campaign client reconnect after {reason} (skip ReturnToMenu)");
+            isConnectedToServer = false;
+            if (C2SConnection != HSteamNetConnection.Invalid)
+                SteamNetworkingSockets.CloseConnection(C2SConnection, 0, string.Empty, false);
+            C2SConnection = HSteamNetConnection.Invalid;
+            IsClient = true;
+            StartCoroutine(RepeatTryConnect());
+            return true;
+        }
+
         public void StartAsClient(CSteamID host)
         {
             Plugin.logger.LogInfo("Starting client.");
 
             IsClient = true;
 
-            var player = ActorManager.instance.player;
+            var player = ActorManager.instance != null ? ActorManager.instance.player : null;
+            if (player != null && player.GetComponent<GuidComponent>() == null)
             {
                 int id = RandomGen.Next(13337, int.MaxValue);
 
                 player.gameObject.AddComponent<GuidComponent>().guid = id;
 
-                ClientActors.Add(id, player);
+                ClientActors[id] = player;
                 OwnedActors.Add(id);
             }
-
 
             StartCoroutine(RepeatTryConnect());
         }
 
         public IEnumerator RepeatTryConnect()
         {
+            IsClient = true;
             isConnectedToServer = false;
             whenStartConnecting = (int)Time.time;
             if (C2SConnection != null || C2SConnection == HSteamNetConnection.Invalid)
@@ -1075,7 +1137,7 @@ namespace RavenM
             return actors;
         }
 
-        public void SendPacketToServer(byte[] data, PacketType type, int send_flags)
+        byte[] BuildOutboundPacket(byte[] data, PacketType type)
         {
             _totalOut++;
 
@@ -1107,6 +1169,13 @@ namespace RavenM
             else
                 _specificBytesOut[type] = packet_data.Length;
 
+            return packet_data;
+        }
+
+        public bool SendPacketToServer(byte[] data, PacketType type, int send_flags)
+        {
+            byte[] packet_data = BuildOutboundPacket(data, type);
+
             // This is safe. We are only pinning the array.
             unsafe
             {
@@ -1114,9 +1183,102 @@ namespace RavenM
                 {
                     var res = SteamNetworkingSockets.SendMessageToConnection(C2SConnection, (IntPtr)p_msg, (uint)packet_data.Length, send_flags, out long num);
                     if (res != EResult.k_EResultOK)
-                        Plugin.logger.LogError($"Packet failed to send: {res}");
+                    {
+                        Plugin.logger.LogError($"Packet failed to send: {res} type={type} conn={C2SConnection.m_HSteamNetConnection} isClient={IsClient} isHost={IsHost}");
+                        return false;
+                    }
                 }
             }
+            return true;
+        }
+
+        /// <summary>
+        /// Host→peers send that does not require the host C2S loopback (IsClient).
+        /// Used for ArcadeMeta during campaign lobby before StartGame.
+        /// </summary>
+        public bool BroadcastPacketToServerConnections(byte[] data, PacketType type, int send_flags)
+        {
+            if (!IsHost)
+                return false;
+
+            byte[] packet_data = BuildOutboundPacket(data, type);
+            int peerCount = ServerConnections.Count;
+            if (peerCount == 0)
+            {
+                Plugin.logger.LogInfo($"Broadcast {type}: no ServerConnections yet (ok, will retry on next change)");
+                return true;
+            }
+
+            CSteamID localId = default;
+            try { localId = SteamUser.GetSteamID(); }
+            catch { /* ignore */ }
+
+            int okCount = 0;
+            int skippedSelf = 0;
+            unsafe
+            {
+                fixed (byte* p_msg = packet_data)
+                {
+                    for (int i = ServerConnections.Count - 1; i >= 0; i--)
+                    {
+                        var connection = ServerConnections[i];
+                        if (IsHostSelfServerConnection(connection, localId))
+                        {
+                            skippedSelf++;
+                            continue;
+                        }
+
+                        var res = SteamNetworkingSockets.SendMessageToConnection(connection, (IntPtr)p_msg, (uint)packet_data.Length, send_flags, out long num);
+                        if (res == EResult.k_EResultOK)
+                            okCount++;
+                        else
+                            Plugin.logger.LogError($"Broadcast failed: {res} type={type} conn={connection.m_HSteamNetConnection}");
+                    }
+                }
+            }
+
+            if (type != PacketType.Trigger
+                && IsClient
+                && C2SConnection != HSteamNetConnection.Invalid
+                && isConnectedToServer)
+            {
+                unsafe
+                {
+                    fixed (byte* p_msg = packet_data)
+                    {
+                        SteamNetworkingSockets.SendMessageToConnection(C2SConnection, (IntPtr)p_msg, (uint)packet_data.Length, send_flags, out _);
+                    }
+                }
+            }
+
+            if (type == PacketType.Trigger && (okCount > 0 || skippedSelf > 0))
+            {
+                Plugin.logger.LogDebug(
+                    $"Broadcast Trigger remotes={okCount} skippedSelf={skippedSelf} list={peerCount}");
+            }
+
+            return okCount > 0 || skippedSelf > 0;
+        }
+
+        /// <summary>
+        /// Host's own ConnectP2P loopback appears as a ServerConnections peer. Broadcasting
+        /// to it + PollGroup relay duplicates every packet to real guests.
+        /// </summary>
+        static bool IsHostSelfServerConnection(HSteamNetConnection connection, CSteamID localId)
+        {
+            if (connection == HSteamNetConnection.Invalid)
+                return true;
+            try
+            {
+                if (SteamNetworkingSockets.GetConnectionInfo(connection, out SteamNetConnectionInfo_t info))
+                {
+                    var remote = info.m_identityRemote.GetSteamID();
+                    if (localId.IsValid() && remote.IsValid() && remote == localId)
+                        return true;
+                }
+            }
+            catch { /* fall through */ }
+            return false;
         }
 
         private void OnConnectionStatus(SteamNetConnectionStatusChangedCallback_t pCallback)
@@ -1172,6 +1334,8 @@ namespace RavenM
                                 (IntPtr)(&_2mb));
                         }
                         Plugin.logger.LogInfo("Accepted the connection");
+                        if (Arcade.ArcadeLobbyKeys.IsCampaignLobby())
+                            Arcade.ArcadeMetaNet.PushFullSnapshotNow();
                         break;
 
                     case ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ClosedByPeer:
@@ -1267,14 +1431,33 @@ namespace RavenM
                         if(!isConnectedToServer)
                             ChatManager.instance.AppendToChatLink(ChatManager.HASH_USER_NULL, "Connected");
                         isConnectedToServer = true;
+                        if (Arcade.ArcadeLobbyKeys.IsCampaignLobby())
+                        {
+                            Arcade.ArcadeSession.MetaSyncActive = true;
+                            if (!IsHost)
+                            {
+                                IsClient = true;
+                                Arcade.ArcadeSession.AllowLocalSaveMutations = false;
+                                Plugin.logger.LogInfo("[Arcade] Connected as campaign client (IsClient=true)");
+                                if (Ravenfield.Campaign.CampaignState.HasActiveCampaign()
+                                    && Arcade.ArcadeSession.SafeIsInLobbyScene())
+                                    Arcade.ArcadeMetaNet.FlushDeferredSnapshot();
+                                else
+                                    Plugin.logger.LogInfo("[ArcadeMeta] Connected FlushDeferred skipped — not in lobby scene");
+                            }
+                        }
                         break;
 
                     case ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ClosedByPeer:
+                        if (TryReconnectCampaignClient("ClosedByPeer"))
+                            break;
                         Plugin.logger.LogInfo($"Connection closed by peer for vaild hSock, return to mainmenu.");
                         GameManager.ReturnToMenu();
                         break;
                     case ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ProblemDetectedLocally:
                         Plugin.logger.LogInfo($"Killing connection from {info.m_identityRemote.GetSteamID()} for vaild hSock.");
+                        if (TryReconnectCampaignClient("ProblemDetectedLocally"))
+                            break;
                         break;
                 }
             }
@@ -1739,9 +1922,8 @@ namespace RavenM
                                 break;
                             case PacketType.GameStateUpdate:
                                 {
-                                    switch (GameModeBase.activeGameMode.gameModeType)
-                                    {
-                                        case GameModeType.Battalion:
+                                    var activeMode = GameModeBase.activeGameMode;
+                                    if (activeMode is BattleMode)
                                             {
                                                 var gameUpdatePacket = dataStream.ReadBattleStatePacket();
 
@@ -1770,8 +1952,7 @@ namespace RavenM
                                                         ActorManager.instance.spawnPoints[i].SetOwner(gameUpdatePacket.SpawnPointOwners[i]);
                                                 }
                                             }
-                                            break;
-                                        case GameModeType.Domination:
+                                    else if (activeMode is DominationMode)
                                             {
                                                 var gameUpdatePacket = dataStream.ReadDominationStatePacket();
 
@@ -1815,8 +1996,7 @@ namespace RavenM
                                                     typeof(DominationMode).GetField("startDominationAction", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(dominationObj, startDominationAction);
                                                 }
                                             }
-                                            break;
-                                        case GameModeType.PointMatch:
+                                    else if (activeMode is PointMatch)
                                             {
                                                 var gameUpdatePacket = dataStream.ReadPointMatchStatePacket();
 
@@ -1833,8 +2013,7 @@ namespace RavenM
 
                                                 typeof(PointMatch).GetMethod("AddScore", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(pointMatchObj, new object[] { 0, 0 });
                                             }
-                                            break;
-                                        case GameModeType.Skirmish:
+                                    else if (activeMode is SkirmishMode)
                                             {
                                                 var gameUpdatePacket = dataStream.ReadSkirmishStatePacket();
 
@@ -1867,8 +2046,7 @@ namespace RavenM
                                                     typeof(SkirmishMode).GetField("lockDominationAction", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(skirmishObj, lockDominationAction);
                                                 }
                                             }
-                                            break;
-                                        case GameModeType.SpecOps:
+                                    else if (activeMode is SpecOpsMode)
                                             {
                                                 var gameUpdatePacket = dataStream.ReadSpecOpsStatePacket();
 
@@ -1966,8 +2144,7 @@ namespace RavenM
                                                     specOpsObj.attackerSquad = FpsActorController.instance.playerSquad;
                                                 }
                                             }
-                                            break;
-                                        case GameModeType.Haunted:
+                                    else if (activeMode is SpookOpsMode)
                                             {
                                                 var gameUpdatePacket = dataStream.ReadHauntedStatePacket();
 
@@ -2017,10 +2194,9 @@ namespace RavenM
 
                                                 HauntedActorDiedPatch.CheckLoseCondition();
                                             }
-                                            break;
-                                        default:
+                                    else
+                                    {
                                             Plugin.logger.LogError("Got game mode update for unsupported type?");
-                                            break;
                                     }
                                 }
                                 break;
@@ -2028,7 +2204,7 @@ namespace RavenM
                                 {
                                     var flarePacket = dataStream.ReadFireFlarePacket();
 
-                                    if (GameModeBase.activeGameMode.gameModeType != GameModeType.SpecOps)
+                                    if (!(GameModeBase.activeGameMode is SpecOpsMode))
                                     {
                                         Plugin.logger.LogError("Attempted to fire flare while not in spec ops.");
                                         break;
@@ -2412,13 +2588,24 @@ namespace RavenM
                                     typeof(DetectionUi).GetMethod("StartDetection", BindingFlags.Static | BindingFlags.Public).Invoke(null, new object[] { controller });
                                 }
                                 break;
+                            case PacketType.ArcadeMeta:
+                                {
+                                    Arcade.ArcadeMetaNet.HandlePacket(dataStream);
+                                    break;
+                                }
                             case PacketType.Trigger:
                                 {
                                     var triggerPacket = dataStream.ReadTriggerPacket();
                                     Plugin.logger.LogDebug($"Receiving Trigger Packet with ID: {triggerPacket.Id}");
-                                    List<TriggerBaseComponent> baseComponents = FindObjectsOfType<TriggerBaseComponent>().ToList();
-                                    List<TriggerReceiver> baseReceivers = FindObjectsOfType<TriggerReceiver>().ToList();
+
+                                    var baseComponents = Resources.FindObjectsOfTypeAll<TriggerBaseComponent>()
+                                        .Where(c => c != null && c.gameObject != null && c.gameObject.scene.IsValid())
+                                        .ToList();
+                                    var baseReceivers = Resources.FindObjectsOfTypeAll<TriggerReceiver>()
+                                        .Where(c => c != null && c.gameObject != null && c.gameObject.scene.IsValid())
+                                        .ToList();
                                     Plugin.logger.LogDebug(baseComponents.Count);
+
                                     TriggerBaseComponent source = null;
                                     foreach (TriggerBaseComponent component in baseComponents)
                                     {
@@ -2428,11 +2615,7 @@ namespace RavenM
                                             break;
                                         }
                                     }
-                                    if (source == null)
-                                    {
-                                        Plugin.logger.LogWarning($"Failed to find source for trigger packet! packetID: {triggerPacket.Id}, sourceId: {triggerPacket.SourceId}");
-                                        return;
-                                    }
+
                                     TriggerReceiver targetReceiver = null;
                                     foreach (TriggerReceiver receiver in baseReceivers)
                                     {
@@ -2442,15 +2625,29 @@ namespace RavenM
                                             break;
                                         }
                                     }
+
+                                    bool campaignMeta = Arcade.ArcadeLobbyKeys.IsCampaignLobby() && Arcade.ArcadeSession.MetaSyncActive;
+                                    if (source == null)
+                                    {
+                                        if (campaignMeta)
+                                            Arcade.ArcadeTriggerResolveLog.LogSourceMiss(triggerPacket.Id, triggerPacket.SourceId);
+                                        else
+                                            Plugin.logger.LogWarning($"Failed to find source for trigger packet! packetID: {triggerPacket.Id}, sourceId: {triggerPacket.SourceId}");
+                                    }
                                     if (targetReceiver == null)
                                     {
-                                        Plugin.logger.LogWarning($"Failed to find target receiver for trigger packet!! : {triggerPacket.Id}");
-                                        return;
+                                        if (campaignMeta)
+                                            Arcade.ArcadeTriggerResolveLog.LogTargetMiss(triggerPacket.Id);
+                                        else
+                                            Plugin.logger.LogWarning($"Failed to find target receiver for trigger packet!! : {triggerPacket.Id}");
+                                        break; // do not abort FixedUpdate
                                     }
 
-                                    TriggerSignal signal = new TriggerSignal(source);
-                                    signal.context.actor = triggerPacket.ActorId != -1 ? ClientActors[triggerPacket.ActorId] : null;
-                                    signal.context.vehicle = triggerPacket.VehicleId != -1 ? ClientVehicles[triggerPacket.VehicleId] : null;
+                                    TriggerSignal signal = source != null ? new TriggerSignal(source) : new TriggerSignal(targetReceiver);
+                                    if (triggerPacket.ActorId != -1 && ClientActors.TryGetValue(triggerPacket.ActorId, out var trigActor))
+                                        signal.context.actor = trigActor;
+                                    if (triggerPacket.VehicleId != -1 && ClientVehicles.TryGetValue(triggerPacket.VehicleId, out var trigVehicle))
+                                        signal.context.vehicle = trigVehicle;
                                     try
                                     {
                                         targetReceiver.ReceiveSignal(signal);
@@ -2520,6 +2717,9 @@ namespace RavenM
             {
                 MainSendTick.Start();
 
+                if (!isConnectedToServer || C2SConnection == HSteamNetConnection.Invalid)
+                    return;
+
                 SendActorStates();
 
                 SendVehicleStates();
@@ -2542,9 +2742,8 @@ namespace RavenM
 
             byte[] data = null;
 
-            switch (GameModeBase.activeGameMode.gameModeType)
-            {
-                case GameModeType.Battalion:
+            var activeMode = GameModeBase.activeGameMode;
+            if (activeMode is BattleMode)
                     {
                         var battleObj = GameModeBase.activeGameMode as BattleMode;
 
@@ -2568,8 +2767,7 @@ namespace RavenM
                         }
                         data = memoryStream.ToArray();
                     }
-                    break;
-                case GameModeType.Domination:
+            else if (activeMode is DominationMode)
                     {
                         var dominationObj = GameModeBase.activeGameMode as DominationMode;
 
@@ -2602,8 +2800,7 @@ namespace RavenM
                         }
                         data = memoryStream.ToArray();
                     }
-                    break;
-                case GameModeType.PointMatch:
+            else if (activeMode is PointMatch)
                     {
                         var pointMatchObj = GameModeBase.activeGameMode as PointMatch;
 
@@ -2627,8 +2824,7 @@ namespace RavenM
                         }
                         data = memoryStream.ToArray();
                     }
-                    break;
-                case GameModeType.Skirmish:
+            else if (activeMode is SkirmishMode)
                     {
                         var skirmishObj = GameModeBase.activeGameMode as SkirmishMode;
 
@@ -2654,8 +2850,7 @@ namespace RavenM
                         }
                         data = memoryStream.ToArray();
                     }
-                    break;
-                case GameModeType.SpecOps:
+            else if (activeMode is SpecOpsMode)
                     {
                         var specOpsObj = GameModeBase.activeGameMode as SpecOpsMode;
 
@@ -2723,8 +2918,7 @@ namespace RavenM
                         }
                         data = memoryStream.ToArray();
                     }
-                    break;
-                case GameModeType.Haunted:
+            else if (activeMode is SpookOpsMode)
                     {
                         var hauntedObj = GameModeBase.activeGameMode as SpookOpsMode;
 
@@ -2749,8 +2943,6 @@ namespace RavenM
                         }
                         data = memoryStream.ToArray();
                     }
-                    break;
-            }
 
             if (data == null)
                 return;
@@ -2848,6 +3040,9 @@ namespace RavenM
 
         public void SendActorStates()
         {
+            if (Arcade.ArcadeSession.SafeIsInLobbyScene())
+                return;
+
             var bulkActorUpdate = new BulkActorUpdate
             {
                 Updates = new List<ActorPacket>(),
@@ -2855,7 +3050,21 @@ namespace RavenM
 
             foreach (var owned_actor in OwnedActors)
             {
-                var actor = ClientActors[owned_actor];
+                if (!ClientActors.TryGetValue(owned_actor, out var actor) || actor == null)
+                    continue;
+                if (actor.controller == null)
+                    continue;
+
+                Vector2 parachuteInput = Vector2.zero;
+                try
+                {
+                    if (!actor.dead)
+                        parachuteInput = actor.controller.ParachuteInput();
+                }
+                catch
+                {
+                    continue;
+                }
 
                 ActorPacket net_actor = new ActorPacket
                 {
@@ -2881,7 +3090,7 @@ namespace RavenM
                                         actor.controller.FacingDirection(),
                     HelicopterInput = actor.seat != null ? (Vector4?)actor.controller.HelicopterInput() : null,
                     LadderInput = actor.dead ? 0f : actor.controller.LadderInput(),
-                    ParachuteInput = actor.dead ? Vector2.zero : actor.controller.ParachuteInput(),
+                    ParachuteInput = parachuteInput,
                     // Not the real controller.RangeInput(), but what the mortar sees. Otherwise,
                     // the other clients cant keep up with the fast mouse scrolls.
                     RangeInput = !actor.dead && actor.IsSeated() && actor.seat.HasActiveWeapon() && actor.seat.activeWeapon.GetType() == typeof(Mortar)

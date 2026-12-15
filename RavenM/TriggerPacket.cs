@@ -16,6 +16,17 @@ namespace RavenM
     {
         static bool Prefix(TriggerSend __instance)
         {
+            if (Arcade.ArcadeSession.AllowTriggerCascade || Arcade.ArcadeSession.ApplyingSnapshot)
+                return true;
+            if (Arcade.ArcadeSession.MetaSyncActive
+                && Arcade.ArcadeSession.IsNonHostClient()
+                && Arcade.ArcadeSession.SafeIsInLobbyScene()
+                && !Arcade.ArcadeSession.LobbyCategoryPicked
+                && (Arcade.ArcadeSession.LastLobbyUiPhase == Arcade.ArcadeSession.LobbyPhasePicker
+                    || !Arcade.ArcadeSession.IntroFullyApplied))
+                return true;
+            if (Arcade.ArcadeSession.ShouldBlockNonHostCampaignInput())
+                return false;
             if (IngameNetManager.instance.IsClient && !IngameNetManager.instance.IsHost)
                 return false;
             return true;
@@ -27,6 +38,8 @@ namespace RavenM
     {
         static bool Prefix(TriggerOnDestructibleDamage __instance)
         {
+            if (Arcade.ArcadeSession.ShouldBlockNonHostCampaignInput())
+                return false;
             if (IngameNetManager.instance.IsClient && !IngameNetManager.instance.IsHost)
                 return false;
             return true;
@@ -127,8 +140,43 @@ namespace RavenM
             using (var writer = new ProtocolWriter(memoryStream))
                 writer.Write(triggerPacket);
             byte[] data = memoryStream.ToArray();
-            IngameNetManager.instance.SendPacketToServer(data, PacketType.Trigger, Constants.k_nSteamNetworkingSend_Reliable);
+
+            bool campaignLobby = Arcade.ArcadeSession.MetaSyncActive
+                && Arcade.ArcadeLobbyKeys.IsCampaignLobby()
+                && LobbySystem.instance != null
+                && LobbySystem.instance.IsLobbyOwner;
+
+            if (campaignLobby)
+            {
+                IngameNetManager.instance.BroadcastPacketToServerConnections(
+                    data, PacketType.Trigger, Constants.k_nSteamNetworkingSend_Reliable);
+                MaybeStampLobbyPhase(__instance);
+            }
+            else
+            {
+                IngameNetManager.instance.SendPacketToServer(data, PacketType.Trigger, Constants.k_nSteamNetworkingSend_Reliable);
+            }
             return true;
+        }
+
+        static void MaybeStampLobbyPhase(TriggerReceiver receiver)
+        {
+            if (receiver == null || receiver.gameObject == null)
+                return;
+            string name = receiver.gameObject.name ?? "";
+            byte phase = 255;
+            if (name.IndexOf("PickEquipment", StringComparison.OrdinalIgnoreCase) >= 0)
+                phase = Arcade.ArcadeSession.LobbyPhaseEquipment;
+            else if (name.IndexOf("PickVehicles", StringComparison.OrdinalIgnoreCase) >= 0)
+                phase = Arcade.ArcadeSession.LobbyPhaseVehicle;
+            else if (name.IndexOf("PickReinforcement", StringComparison.OrdinalIgnoreCase) >= 0)
+                phase = Arcade.ArcadeSession.LobbyPhaseReinforcements;
+
+            if (phase == 255)
+                return;
+
+            Plugin.logger.LogInfo($"[ArcadeTrigger] Pick activation go={name} phase={phase}");
+            Arcade.ArcadeSession.SetLobbyUiPhase(phase, pushSnapshot: true);
         }
 
         public static int GetTriggerComponentHash(TriggerBaseComponent component)

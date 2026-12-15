@@ -35,5 +35,7 @@
         RemoveActor,
         StartDetection,
         Trigger,
+        /// <summary>Arcade host SaveData / mission meta (RavenM.Arcade extension).</summary>
+        ArcadeMeta,
     }
 }
