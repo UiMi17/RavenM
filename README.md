@@ -1,31 +1,35 @@
-# RavenM
+# RavenM - Arcade co-op (experimental)
 
-A Ravenfield multiplayer mod.
+A fork of [RavenM Community Edition](https://github.com/RavenfieldCommunity/RavenM) aimed at playing Ravenfield **Campaigns** with friends, same kind of lobbies and sync you already know from Instant Action multiplayer, extended toward campaign style maps.
 
-[![Discord](https://img.shields.io/discord/458403487982682113.svg?label=Discord&logo=Discord&colorB=7289da&style=for-the-badge)](https://discord.gg/63zE4gY)
+This is WIP. **Not** the official CE build.
 
-## This mod is very **W.I.P.** There are a lot of bugs and opportunities to crash, so please report anything you find!
+If you only want Instant Action multiplayer, stick with [RavenfieldCommunity/RavenM](https://github.com/RavenfieldCommunity/RavenM).
 
-## Installing&details
+## What you need
 
-> [!tip]
->
-> More things like detailed installation steps, please go to https://ravenfieldcommunity.github.io/docs/en/Projects/ravenm.html
+- Ravenfield with [BepInEx 5](https://docs.bepinex.dev/articles/user_guide/installation/index.html)
+- A build of **this** fork (see below)
 
-**Important Note:** RavenM does not support BepInEx v6. Please ensure to install BepInEx v5.
+## Trying it
 
-This mod depends on [BepInEx](https://github.com/BepInEx/BepInEx), a cross-platform Unity modding framework. 
+1. Grab the latest zip from [Releases](https://github.com/UiMi17/RavenM/releases)
+2. Put `RavenM.dll` in `Ravenfield/BepInEx/plugins/` (replaces CE's dll if you already run RavenM)
+3. Launch with BepInEx 5 and the Campaigns content you want to play
 
-First, install BepInEx into Ravenfield following the installation instructions [here](https://docs.bepinex.dev/articles/user_guide/installation/index.html). As per the instructions, make sure to run the game at least once with BepInEx installed before adding the mod to generate config files.
+For more info see the [CE docs](https://ravenfieldcommunity.github.io/docs/en/Projects/ravenm.html).
 
-Next, Download RavenM [here](https://github.com/RavenfieldCommunity/RavenM/releases/latest) and unzip the file, place `RavenM.dll` into `Ravenfield/BepInEx/plugins/`. Optionally, you may also place `RavenM.pdb` to help us debug when there is.
+**Maintainers:** Cut a build with `git tag v0.9.1-campaigns.1` and `git push origin v0.9.1-campaigns.1`. Local run: `./scripts/pack-release.sh 0.9.1-campaigns.1`.
 
-> [!tip]
->
-> Latest build is updated at ![](https://img.shields.io/badge/dynamic/json?label=UTC&logo=GitHub&style=flat-square&url=https%3A%2F%2Fapi.github.com%2Frepos%2FRavenfieldCommunity%2FRavenM%2Freleases%2Flatest&query=%24.assets%5B0%5D.updated_at).
->
-> The testing build([here](https://github.com/RavenfieldCommunity/RavenM/releases) and find out the "`test`" tab to download) is updated at ![](https://img.shields.io/badge/dynamic/json?label=UTC&logo=GitHub&style=flat-square&url=https%3A%2F%2Fapi.github.com%2Frepos%2FRavenfieldCommunity%2FRavenM%2Freleases%2F225323657&query=%24.assets%5B0%5D.updated_at).
->
-> Sometimes we suggest you use testing build instead.
+## Feedback
 
-Run the game and RavenM should now be installed.
+- **Campaigns fork** -  [open an Issue](https://github.com/UiMi17/RavenM/issues) here (host or guest changes, map, what went wrong, logs if you have them)
+- **General RavenM** community - [CE Discord](https://discord.gg/63zE4gY)
+
+If you **REALLY *(~~kidding, text whenever :P~~)*** need to reach this fork's maintainer directly: Discord `uimi17`.
+
+Pull requests that help Campaigns coop modes or STOP Instant Action from regressing are welcome :)
+
+## Credit
+
+Fork of RavenM Community Edition.

@@ -46,7 +46,7 @@
     <HyperVSharedDir Condition="'$(HyperVSharedDir)' == ''">D:\Programming\OtherStuff\Hyper-V\SharedFolder</HyperVSharedDir>
   </PropertyGroup>
 
-  <Target Name="DeployRavenMDll" AfterTargets="Build">
+  <Target Name="DeployRavenMDll" AfterTargets="Build" Condition="'$(SkipLocalDeploy)' != 'true' And '$(CI)' != 'true' And '$(GITHUB_ACTIONS)' != 'true'">
     <MakeDir Directories="$(RavenfieldPluginsDir)" />
     <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(RavenfieldPluginsDir)\$(TargetFileName)" SkipUnchangedFiles="false" OverwriteReadOnlyFiles="true" />
     <Message Importance="high" Text="Deployed $(TargetFileName) → $(RavenfieldPluginsDir)" />

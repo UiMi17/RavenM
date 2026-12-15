@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master, dev]
+  pull_request:
+    branches: [main, master, dev]
+
+jobs:
+  build:
+    name: Build
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build RavenM
+        run: dotnet build RavenM/RavenM.csproj -c Release -p:SkipLocalDeploy=true
+
+      - name: Upload RavenM.dll
+        uses: actions/upload-artifact@v4
+        with:
+          name: RavenM
+          path: RavenM/bin/Release/net46/RavenM.dll
+          if-no-files-found: error
