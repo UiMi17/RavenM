@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using HarmonyLib;
 using UnityEngine;
 using System.Collections.Generic;
@@ -79,7 +79,7 @@ namespace RavenM
             if (!LobbySystem.instance.InLobby)
                 return;
 
-            if (GameModeBase.activeGameMode.gameModeType != GameModeType.SpecOps)
+            if (!(GameModeBase.activeGameMode is SpecOpsMode))
                 return;
 
             if (__instance.team != (GameModeBase.activeGameMode as SpecOpsMode).attackingTeam)

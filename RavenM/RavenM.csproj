@@ -30,7 +30,8 @@
     <PackageReference Include="BepInEx.Analyzers" Version="1.0.8" PrivateAssets="all" />
     <PackageReference Include="BepInEx.Core" Version="5.4.21" />
     <PackageReference Include="BepInEx.PluginInfoProps" Version="2.1.0" />
-    <PackageReference Include="Ravenfield.GameLibs" Version="0.39.1" IncludeAssets="compile" />
+    <!-- Newest published GameLibs (EA40). No 0.41 package yet; runtime is live EA41. -->
+    <PackageReference Include="Ravenfield.GameLibs" Version="0.40.1" IncludeAssets="compile" />
     <PackageReference Include="Ravenfield.ThirdpartyLibs" Version="0.32.1" IncludeAssets="compile" />
     <PackageReference Include="UnityEngine.Modules" Version="2020.3.48" IncludeAssets="compile" />
   </ItemGroup>
@@ -38,4 +39,22 @@
   <ItemGroup Condition="'$(TargetFramework.TrimEnd(`0123456789`))' == 'net'">
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.2" PrivateAssets="all" />
   </ItemGroup>
+
+  <!-- Local deploy: host BepInEx plugins + Hyper-V SMB share for guest client. -->
+  <PropertyGroup>
+    <RavenfieldPluginsDir Condition="'$(RavenfieldPluginsDir)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\BepInEx\plugins'))</RavenfieldPluginsDir>
+    <HyperVSharedDir Condition="'$(HyperVSharedDir)' == ''">D:\Programming\OtherStuff\Hyper-V\SharedFolder</HyperVSharedDir>
+  </PropertyGroup>
+
+  <Target Name="DeployRavenMDll" AfterTargets="Build">
+    <MakeDir Directories="$(RavenfieldPluginsDir)" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(RavenfieldPluginsDir)\$(TargetFileName)" SkipUnchangedFiles="false" OverwriteReadOnlyFiles="true" />
+    <Message Importance="high" Text="Deployed $(TargetFileName) → $(RavenfieldPluginsDir)" />
+
+    <MakeDir Directories="$(HyperVSharedDir)" ContinueOnError="true" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(HyperVSharedDir)\$(TargetFileName)" SkipUnchangedFiles="false" OverwriteReadOnlyFiles="true" ContinueOnError="true" />
+    <Copy SourceFiles="$(TargetDir)$(TargetName).pdb" DestinationFiles="$(HyperVSharedDir)\$(TargetName).pdb" SkipUnchangedFiles="false" OverwriteReadOnlyFiles="true" ContinueOnError="true" Condition="Exists('$(TargetDir)$(TargetName).pdb')" />
+    <Message Importance="high" Text="Deployed $(TargetFileName) → $(HyperVSharedDir) (\\HOST\RavenMDeploy)" Condition="Exists('$(HyperVSharedDir)\$(TargetFileName)')" />
+    <Warning Text="Could not deploy to Hyper-V share: $(HyperVSharedDir)" Condition="!Exists('$(HyperVSharedDir)\$(TargetFileName)')" />
+  </Target>
 </Project>

@@ -1,4 +1,4 @@
-﻿using Lua;
+using Lua;
 using Steamworks;
 using System;
 using System.Collections.Generic;
@@ -184,10 +184,11 @@ namespace RavenM.RSPatch.Wrapper
                 var teamInfo = GameManager.instance.gameInfo.team[i];
                 foreach (var slotReal in teamInfo.vehicleSlot)
                 {
-                    foreach (var a in slotReal.Value.AllPrefabs())
+                    foreach (var vehicle in slotReal.Value.All())
                     {
-                        var hash = a.GetHashCode().ToString();
-                        if (!networkGameObjects.ContainsKey(hash)) networkGameObjects.Add(hash, a);
+                        var prefab = vehicle.prefab;
+                        var hash = prefab.GetHashCode().ToString();
+                        if (!networkGameObjects.ContainsKey(hash)) networkGameObjects.Add(hash, prefab);
                     }
                 }
             }
